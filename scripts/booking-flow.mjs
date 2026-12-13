@@ -186,6 +186,7 @@ export async function runBookingFlow(page, courtCount, { freshPage } = {}) {
   let dayNotVisible = false;
   let flowFailures = 0;
   let retryAfterError = false;
+  let attempt = 0;
 
   // Always make at least one pass, even when the deadline is 0.
   while (attempt === 0 || retryAfterError || Date.now() < deadline) {
