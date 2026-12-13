@@ -7,6 +7,14 @@ import { DateTime } from 'luxon';
 export const EASTERN_TZ = 'America/New_York';
 
 /**
+ * Start (midnight) of today in Eastern Time.
+ * @returns {Date}
+ */
+export function startOfEasternDay() {
+  return DateTime.now().setZone(EASTERN_TZ).startOf('day').toJSDate();
+}
+
+/**
  * Next instant when the local clock reads hour:minute in Eastern Time.
  * @param {number} hour - 0–23
  * @param {number} minute - 0–59

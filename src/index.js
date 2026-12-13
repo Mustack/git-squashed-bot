@@ -3,7 +3,11 @@ import fs from 'node:fs/promises';
 import { Client, GatewayIntentBits, Partials } from 'discord.js';
 import schedule from 'node-schedule';
 import { parseTime, formatTime } from './utils/parseTime.js';
-import { EASTERN_TZ, nextEasternWallTime } from './utils/easternTime.js';
+import {
+  EASTERN_TZ,
+  nextEasternWallTime,
+  startOfEasternDay,
+} from './utils/easternTime.js';
 import { BOOKING_DAY, BOOKING_URL } from '../scripts/booking-flow.mjs';
 
 const REACTION_EMOJI = '✋';
@@ -21,6 +25,9 @@ let scheduledPoll = null;
 
 /** @type {schedule.Job | null} */
 let bookingJob = null;
+
+/** Poll message IDs a booking has already run for, so two jobs never book the same poll twice. */
+const bookedPollIds = new Set();
 
 const client = new Client({
   intents: [
@@ -259,6 +266,67 @@ async function runPreflightCheck() {
   }
 }
 
+/**
+ * Finds the poll the bot posted today (Eastern Time) in the given channel: the newest message
+ * from this bot whose text is exactly POLL_TEXT. Reads the channel history rather than memory,
+ * so it still works after the bot restarts between the poll and the booking.
+ * @param {import('discord.js').TextBasedChannel} channel
+ * @returns {Promise<import('discord.js').Message | null>}
+ */
+async function findTodaysPollMessage(channel) {
+  const dayStart = startOfEasternDay().getTime();
+  let before;
+  // Up to 1,000 messages back; stop once we pass the start of today.
+  for (let page = 0; page < 10; page++) {
+    const batch = await channel.messages.fetch({ limit: 100, before });
+    if (batch.size === 0) return null;
+    // Collections from fetch are newest-first.
+    for (const message of batch.values()) {
+      if (message.createdTimestamp < dayStart) return null;
+      if (message.author.id === client.user.id && isPollMessage(message)) {
+        return message;
+      }
+    }
+    before = batch.last().id;
+  }
+  return null;
+}
+
+/** Posts a diagnostic message to the test channel, if one is configured. */
+async function postToTestChannel(text) {
+  const testChannelId = getTestChannelId();
+  if (!testChannelId) return;
+  try {
+    const channel = await client.channels.fetch(testChannelId);
+    await channel.send(text);
+  } catch (e) {
+    console.error('Failed to post to test channel:', e);
+  }
+}
+
+/**
+ * The weekly booking job: finds today's poll in the poll channel and books for its reactions.
+ * @param {string} pollChannelId
+ */
+async function runWeeklyBooking(pollChannelId) {
+  try {
+    const channel = await client.channels.fetch(pollChannelId);
+    const poll = await findTodaysPollMessage(channel);
+    if (!poll) {
+      const msg = `⚠️ Booking time, but I couldn't find today's poll in <#${pollChannelId}>, so I didn't book anything. Book manually: ${BOOKING_URL}`;
+      console.error(`[booking] ${msg}`);
+      await postToTestChannel(msg);
+      return;
+    }
+    console.log(
+      `[booking] Found today's poll ${poll.id} (posted ${poll.createdAt.toISOString()}).`,
+    );
+    await runScheduledBooking(channel.id, poll.id);
+  } catch (e) {
+    console.error('Weekly booking job failed:', e);
+  }
+}
+
 async function deleteBookingVideoFile(videoPath) {
   if (!videoPath) return;
   try {
@@ -282,87 +350,106 @@ function scheduleBookingForToday(channelId, messageId) {
   scheduledPoll = { channelId, messageId };
 
   bookingJob = schedule.scheduleJob(runAt, async () => {
-    console.log(`Scheduled booking job running at ${new Date().toISOString()}`);
     try {
-      const channel = await client.channels.fetch(channelId);
-      const message = await channel.messages.fetch(messageId);
-      const attendees = await countReactions(message); // excludes bot
-      // Pairs per court: floor(attendees/2), min 1 court (e.g. 5 → 2, 4 → 2, 6 → 3)
-      const baseCourts = Math.floor(attendees / 2);
-      const courts = DRY_RUN ? attendees * 2 + 1 : baseCourts;
-
-      if (courts < 1) {
-        await channel.send('Not enough attendees to book courts');
-        return;
-      }
-
-      const { ok, videoPath, courtsBooked, dayUnavailable } =
-        await runBooking(courts);
-      try {
-        if (ok) {
-          let bookedMsg;
-          if (dayUnavailable) {
-            bookedMsg = `${BOOKING_DAY} never showed up on the booking site after an hour of checking. You needed ${courts} court${courts > 1 ? 's' : ''}. Keep an eye on the booking site: ${BOOKING_URL}`;
-          } else if (courtsBooked && courtsBooked.length) {
-            const list = courtsBooked.join(', ');
-            if (courtsBooked.length === courts) {
-              bookedMsg = `Booked court${courtsBooked.length > 1 ? 's' : ''}: ${list}! Enjoy your nachos!`;
-            } else {
-              bookedMsg = `I could only get court${courtsBooked.length > 1 ? 's' : ''}: ${list}. You needed ${courts} court${courts > 1 ? 's' : ''}. Keep an eye on the booking site to see if any courts become available: ${BOOKING_URL}`;
-            }
-          } else {
-            bookedMsg = `I could not get any courts. You needed ${courts} court${courts > 1 ? 's' : ''}. Keep an eye on the booking site to see if any courts become available: ${BOOKING_URL}`;
-          }
-          await channel.send(bookedMsg);
-        } else {
-          await channel.send(
-            `⚠️ The booking script failed for **${courts}** court(s). Check the server logs and try booking manually.`,
-          );
-        }
-
-        const shouldSendVideo =
-          !ok || dayUnavailable || courtsBooked.length < courts;
-        if (shouldSendVideo && !videoPath) {
-          console.warn(
-            'Booking did not fully succeed but there is no recording to post (is DISCORD_VIDEO_CHANNEL_ID set?).',
-          );
-        }
-        if (shouldSendVideo && videoPath) {
-          const videoChannelId = getVideoChannelId();
-          if (videoChannelId) {
-            let videoChannel = channel;
-            try {
-              videoChannel = await client.channels.fetch(videoChannelId);
-            } catch (e) {
-              console.error(
-                `DISCORD_VIDEO_CHANNEL_ID: could not fetch channel, using booking channel:`,
-                e.message,
-              );
-            }
-            try {
-              await videoChannel.send({
-                content: !ok
-                  ? 'Recording from the failed booking run:'
-                  : dayUnavailable
-                    ? `Recording of the last attempt (${BOOKING_DAY} never appeared):`
-                    : `Recording from the booking run (got ${courtsBooked.length}/${courts} court${courts > 1 ? 's' : ''}):`,
-                files: [videoPath],
-              });
-            } catch (e) {
-              console.error('Failed to upload booking video:', e);
-            }
-          }
-        }
-      } finally {
-        await deleteBookingVideoFile(videoPath);
-      }
-    } catch (e) {
-      console.error('Booking job failed:', e);
+      await runScheduledBooking(channelId, messageId);
     } finally {
       scheduledPoll = null;
       bookingJob = null;
     }
   });
+}
+
+/**
+ * Counts reactions on the poll message and runs the booking, posting the result to the poll's channel.
+ * Runs at most once per poll message.
+ * @param {string} channelId
+ * @param {string} messageId
+ */
+async function runScheduledBooking(channelId, messageId) {
+  if (bookedPollIds.has(messageId)) {
+    console.log(`Booking already ran for poll ${messageId}; skipping.`);
+    return;
+  }
+  bookedPollIds.add(messageId);
+  console.log(
+    `Booking job running at ${new Date().toISOString()} for poll ${messageId}`,
+  );
+  try {
+    const channel = await client.channels.fetch(channelId);
+    const message = await channel.messages.fetch(messageId);
+    const attendees = await countReactions(message); // excludes bot
+    // Pairs per court: floor(attendees/2), min 1 court (e.g. 5 → 2, 4 → 2, 6 → 3)
+    const baseCourts = Math.floor(attendees / 2);
+    const courts = DRY_RUN ? attendees * 2 + 1 : baseCourts;
+
+    if (courts < 1) {
+      await channel.send('Not enough attendees to book courts');
+      return;
+    }
+
+    const { ok, videoPath, courtsBooked, dayUnavailable } =
+      await runBooking(courts);
+    try {
+      if (ok) {
+        let bookedMsg;
+        if (dayUnavailable) {
+          bookedMsg = `${BOOKING_DAY} never showed up on the booking site after an hour of checking. You needed ${courts} court${courts > 1 ? 's' : ''}. Keep an eye on the booking site: ${BOOKING_URL}`;
+        } else if (courtsBooked && courtsBooked.length) {
+          const list = courtsBooked.join(', ');
+          if (courtsBooked.length === courts) {
+            bookedMsg = `Booked court${courtsBooked.length > 1 ? 's' : ''}: ${list}! Enjoy your nachos!`;
+          } else {
+            bookedMsg = `I could only get court${courtsBooked.length > 1 ? 's' : ''}: ${list}. You needed ${courts} court${courts > 1 ? 's' : ''}. Keep an eye on the booking site to see if any courts become available: ${BOOKING_URL}`;
+          }
+        } else {
+          bookedMsg = `I could not get any courts. You needed ${courts} court${courts > 1 ? 's' : ''}. Keep an eye on the booking site to see if any courts become available: ${BOOKING_URL}`;
+        }
+        await channel.send(bookedMsg);
+      } else {
+        await channel.send(
+          `⚠️ The booking script failed for **${courts}** court(s). Check the server logs and try booking manually.`,
+        );
+      }
+
+      const shouldSendVideo =
+        !ok || dayUnavailable || courtsBooked.length < courts;
+      if (shouldSendVideo && !videoPath) {
+        console.warn(
+          'Booking did not fully succeed but there is no recording to post (is DISCORD_VIDEO_CHANNEL_ID set?).',
+        );
+      }
+      if (shouldSendVideo && videoPath) {
+        const videoChannelId = getVideoChannelId();
+        if (videoChannelId) {
+          let videoChannel = channel;
+          try {
+            videoChannel = await client.channels.fetch(videoChannelId);
+          } catch (e) {
+            console.error(
+              `DISCORD_VIDEO_CHANNEL_ID: could not fetch channel, using booking channel:`,
+              e.message,
+            );
+          }
+          try {
+            await videoChannel.send({
+              content: !ok
+                ? 'Recording from the failed booking run:'
+                : dayUnavailable
+                  ? `Recording of the last attempt (${BOOKING_DAY} never appeared):`
+                  : `Recording from the booking run (got ${courtsBooked.length}/${courts} court${courts > 1 ? 's' : ''}):`,
+              files: [videoPath],
+            });
+          } catch (e) {
+            console.error('Failed to upload booking video:', e);
+          }
+        }
+      }
+    } finally {
+      await deleteBookingVideoFile(videoPath);
+    }
+  } catch (e) {
+    console.error('Booking job failed:', e);
+  }
 }
 
 client.on('messageReactionAdd', async (reaction, user) => {
@@ -469,7 +556,8 @@ client.on('clientReady', () => {
           const channel = await client.channels.fetch(pollChannelId);
           const pollMessage = await channel.send(POLL_TEXT);
           await pollMessage.react(REACTION_EMOJI);
-          scheduleBookingForToday(channel.id, pollMessage.id);
+          // The booking is a separate weekly job (below) that finds this poll in the
+          // channel, so it survives a restart between the poll and the booking.
           void runPreflightCheck();
         } catch (e) {
           console.error('Sunday poll failed:', e.message);
@@ -486,6 +574,20 @@ client.on('clientReady', () => {
           }
         }
       });
+      const booking = getBookingTime();
+      const bookingRule = new schedule.RecurrenceRule();
+      bookingRule.dayOfWeek = 0; // Sunday, same day as the poll
+      bookingRule.hour = booking.hour;
+      bookingRule.minute = booking.minute;
+      bookingRule.second = 0;
+      bookingRule.tz = EASTERN_TZ;
+      schedule.scheduleJob(bookingRule, () => {
+        console.log(
+          `Sunday ${formatTime(booking)} ${EASTERN_TZ}: running weekly booking`,
+        );
+        return runWeeklyBooking(pollChannelId);
+      });
+
       const rawPoll = (process.env.POLL_TIME || DEFAULT_POLL_TIME).trim();
       const rawBooking = (
         process.env.BOOKING_TIME || DEFAULT_BOOKING_TIME
